@@ -47,7 +47,9 @@
 #include <functional>
 #include <boost/thread.hpp>
 #include "source_drive_common.hpp"
+#include "utility/xt32_column_times.hpp"
 #include "utility/xt32_model.hpp"
+#include "utility/xt32_unit.hpp"
 
 class SourceDriver
 {
@@ -107,6 +109,10 @@ protected:
   std::string frame_id_;
   // Per-unit XT-32 sensor model (driver/xt32_model_path, = convert_rings.py); disabled when the key is empty or absent
   Xt32Model xt32_model_;
+  // Per-unit XT-32 calibration, lidar_calib's unit file (driver/xt32_unit_path); disabled when the key is empty or absent
+  Xt32Unit xt32_unit_;
+  // Per-column point times (driver/xt32_column_times, utility/xt32_column_times.hpp), single return only
+  bool xt32_column_times_ = false;
 
   rclcpp::Subscription<std_msgs::msg::UInt8MultiArray>::SharedPtr crt_sub_;
   rclcpp::Subscription<hesai_ros_driver::msg::UdpFrame>::SharedPtr pkt_sub_;
@@ -130,14 +136,21 @@ inline void SourceDriver::Init(const YAML::Node& config)
   frame_id_ = driver_param.input_param.frame_id;
 
   node_ptr_.reset(new rclcpp::Node("hesai_ros_driver_node"));
-  std::string near_field_path, xt32_model_path;
+  std::string near_field_path, xt32_model_path, xt32_unit_path;
   YamlRead<std::string>(config["driver"], "near_field_path", near_field_path, "");
   YamlRead<std::string>(config["driver"], "xt32_model_path", xt32_model_path, "");
+  YamlRead<std::string>(config["driver"], "xt32_unit_path", xt32_unit_path, "");
+  YamlRead<bool>(config["driver"], "xt32_column_times", xt32_column_times_, false);
   if (!near_field_path.empty()) {
     RCLCPP_FATAL(node_ptr_->get_logger(), "near_field_path was replaced by xt32_model_path (whole model, xt32_driver_model.py)");
     exit(-1);
   }
-  if (!xt32_model_path.empty()) {
+  if (!xt32_model_path.empty() && !xt32_unit_path.empty()) {
+    RCLCPP_FATAL(node_ptr_->get_logger(), "xt32_model_path and xt32_unit_path are two models of the same unit: give one");
+    exit(-1);
+  }
+  if (!xt32_model_path.empty() || !xt32_unit_path.empty()) {
+    const char* key = xt32_unit_path.empty() ? "xt32_model_path" : "xt32_unit_path";
     // the model is applied to the raw SDK points: any SDK correction on top would be applied twice
     const auto& fire = driver_param.input_param.firetimes_path;
     const char* clash = nullptr;
@@ -146,15 +159,21 @@ inline void SourceDriver::Init(const YAML::Node& config)
     else if (driver_param.decoder_param.xt_spot_correction) clash = "xt_spot_correction: false";
     else if (!fire.empty() && std::ifstream(fire).good()) clash = "firetimes_path: \"\"";
     if (clash) {
-      RCLCPP_FATAL(node_ptr_->get_logger(), "xt32_model_path needs the SDK to decode raw: set %s", clash);
+      RCLCPP_FATAL(node_ptr_->get_logger(), "%s needs the SDK to decode raw: set %s", key, clash);
       exit(-1);
     }
     std::string msg;
-    if (!xt32_model_.Load(xt32_model_path, msg)) {
+    // 10 Hz unless the unit file gives its spin rate (as lidar_calib)
+    const bool loaded = xt32_unit_path.empty() ? xt32_model_.Load(xt32_model_path, msg)
+                                               : xt32_unit_.Load(xt32_unit_path, 10.0, msg);
+    if (!loaded) {
       RCLCPP_FATAL(node_ptr_->get_logger(), "%s", msg.c_str());
       exit(-1);
     }
     RCLCPP_INFO(node_ptr_->get_logger(), "%s", msg.c_str());
+  }
+  if (xt32_column_times_) {
+    RCLCPP_INFO(node_ptr_->get_logger(), "xt32 column times: each column of a packet at its own time (single return)");
   }
   if (driver_param.input_param.send_point_cloud_ros) {
     pub_ = node_ptr_->create_publisher<sensor_msgs::msg::PointCloud2>(driver_param.input_param.ros_send_point_topic, 10);
@@ -318,10 +337,19 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   sensor_msgs::PointCloud2Iterator<float> iter_intensity_(ros_msg, "intensity");
   sensor_msgs::PointCloud2Iterator<uint16_t> iter_ring_(ros_msg, "ring");
   sensor_msgs::PointCloud2Iterator<double> iter_timestamp_(ros_msg, "timestamp");
+  Xt32ColumnTimes columns;
+  const bool column_times = xt32_column_times_ && frame.return_mode < RETURN_MODE_MULTI;
   for (size_t i = 0; i < points_number; i++)
   {
     LidarPointXYZIRT point = pPoints[i];
-    if (xt32_model_.Enabled()) xt32_model_.Apply(point.x, point.y, point.z, point.ring);
+    if (xt32_unit_.Enabled()) {
+      const bool masked = xt32_unit_.Masked(point.x, point.y, point.z);
+      xt32_unit_.Apply(point.x, point.y, point.z, point.ring, static_cast<float>(point.intensity));
+      if (masked) point.x = point.y = point.z = 0.0f;
+    } else if (xt32_model_.Enabled()) {
+      xt32_model_.Apply(point.x, point.y, point.z, point.ring);
+    }
+    if (column_times) point.timestamp = columns.Next(point.timestamp, point.ring);
     *iter_x_ = point.x;
     *iter_y_ = point.y;
     *iter_z_ = point.z;
