@@ -339,6 +339,14 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
   sensor_msgs::PointCloud2Iterator<double> iter_timestamp_(ros_msg, "timestamp");
   Xt32ColumnTimes columns;
   const bool column_times = xt32_column_times_ && frame.return_mode < RETURN_MODE_MULTI;
+  // The unit file's intensity block works on the whole scan: the published points are gathered, then corrected
+  const bool intensity = xt32_unit_.Enabled() && xt32_unit_.Intensity().Enabled();
+  std::vector<float> scan_x, scan_y, scan_z, scan_i;
+  std::vector<uint16_t> scan_ring;
+  if (intensity) {
+    for (auto* v : {&scan_x, &scan_y, &scan_z, &scan_i}) v->reserve(points_number);
+    scan_ring.reserve(points_number);
+  }
   for (size_t i = 0; i < points_number; i++)
   {
     LidarPointXYZIRT point = pPoints[i];
@@ -348,6 +356,13 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
       if (masked) point.x = point.y = point.z = 0.0f;
     } else if (xt32_model_.Enabled()) {
       xt32_model_.Apply(point.x, point.y, point.z, point.ring);
+    }
+    if (intensity) {
+      scan_x.push_back(point.x);
+      scan_y.push_back(point.y);
+      scan_z.push_back(point.z);
+      scan_ring.push_back(point.ring);
+      scan_i.push_back(static_cast<float>(point.intensity));
     }
     if (column_times) point.timestamp = columns.Next(point.timestamp, point.ring);
     *iter_x_ = point.x;
@@ -362,6 +377,12 @@ inline sensor_msgs::msg::PointCloud2 SourceDriver::ToRosMsg(const LidarDecodedFr
     ++iter_intensity_;
     ++iter_ring_;
     ++iter_timestamp_;   
+  }
+  if (intensity) {
+    xt32_unit_.Intensity().Apply(scan_x.data(), scan_y.data(), scan_z.data(), scan_ring.data(), scan_i.data(),
+                                 points_number, frame.return_mode < RETURN_MODE_MULTI);
+    sensor_msgs::PointCloud2Iterator<float> iter_corrected(ros_msg, "intensity");
+    for (size_t i = 0; i < points_number; ++i, ++iter_corrected) *iter_corrected = scan_i[i];
   }
   // RCLCPP_DEBUG(node_ptr_->get_logger(), "HesaiLidar Runing Status [standby mode:%u]  |  [speed:%u]\n", frame.work_mode, frame.spin_speed);
   RCLCPP_DEBUG(node_ptr_->get_logger(), "%s frame:%d points:%u packet:%d start time:%lf end time:%lf\n", prefix, frame_index, points_number, packet_number, frame_start_timestamp, frame_end_timestamp);
