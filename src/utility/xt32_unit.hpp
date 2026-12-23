@@ -1,6 +1,7 @@
 /************************************************************************************************
   Calibration of one Hesai PandarXT-32 unit (motiv patch): its lidar_calib unit file (format
-  lidar_calib/xt32-unit/1, JSON), applied to every decoded point before it is published.
+  lidar_calib/xt32-unit/1, JSON), applied to every decoded point before it is published. Its optional
+  intensity block is applied to each whole scan afterwards (utility/xt32_intensity.hpp).
 
   A port of lidar_calib's offline tool (`lidar_calib xt32 apply`: lcal/xt32/base.py Base.apply, then
   lcal/xt32/model.py apply_to_points, then the mount mask), operation by operation and in numpy's order,
@@ -36,6 +37,8 @@
 #include <vector>
 #include <yaml-cpp/yaml.h>
 
+#include "utility/xt32_intensity.hpp"
+
 class Xt32Unit
 {
 public:
@@ -51,7 +54,8 @@ public:
         return false;
       }
       std::string error;
-      if (!LoadBase(u["base"], spin_hz, error) || !LoadMount(u["mount"], error) || !LoadModel(u["model"], error)) {
+      if (!LoadBase(u["base"], spin_hz, error) || !LoadMount(u["mount"], error) || !LoadModel(u["model"], error) ||
+          !intensity_.Load(u["intensity"], error)) {
         msg = "xt32 unit " + path + ": " + error;
         return false;
       }
@@ -72,11 +76,15 @@ public:
       for (size_t j = 0; j < blocks_.size(); ++j) what << (j ? "+" : " ") << kNames[blocks_[j].type];
     }
     if (!mask_.empty()) what << "; mount mask " << mask_.size() << " sectors";
+    if (intensity_.Enabled()) what << "; " << intensity_.Describe();
     msg = what.str();
     return true;
   }
 
   bool Enabled() const { return enabled_; }
+
+  // The unit file's intensity block, applied to each whole scan after the geometry (utility/xt32_intensity.hpp)
+  const Xt32Intensity& Intensity() const { return intensity_; }
 
   // Whether the raw point (before Apply) is in the mount mask: it goes to the origin after Apply
   bool Masked(float px, float py, float pz) const
@@ -441,6 +449,7 @@ private:
   std::vector<std::array<double, 3>> mask_;
   std::vector<Block> blocks_;
   std::string serial_, label_;
+  Xt32Intensity intensity_;
 };
 
 #endif  // HESAI_ROS_XT32_UNIT_HPP_
