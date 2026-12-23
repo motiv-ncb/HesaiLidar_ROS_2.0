@@ -6,6 +6,8 @@
 
   A port of lidar_calib's lcal/xt32/intensity.py, operation by operation:
     I' = I exp(-(unit_log + ring_gain_log[ring] + f(log r) + log max(cos, cos_min)))
+  rounded to 0.1 and kept within 0.1 ... 255, the raw reflectivity's range, so that tools that read
+  intensity as 8 bits read it as before; a point with I = 0 keeps it.
   f: piecewise linear in log range on range_nodes_m (range_log), constant outside (numpy's interp);
   cos = |n . P| / (|n| |P|), with the surface normal of the scan's own range image,
     n = (P[c + k] - P[c - k]) x (P[r + 1] - P[r - 1])   (k = columns_each_side, c the column, r the ring),
@@ -107,7 +109,12 @@ public:
       const double lc = std::isnan(c[i]) ? missing_log_ : std::log(std::max(c[i], cos_min_));
       const int r = ring[i] < kRings - 1 ? ring[i] : kRings - 1;
       const double corr = ((unit_log_ + gain_[r]) + Interp(std::log(rho))) + lc;
-      intensity[i] = static_cast<float>(static_cast<double>(intensity[i]) * std::exp(-corr));
+      const double raw = intensity[i];
+      if (!(raw > 0)) continue;   // a point without reflectivity keeps it
+      // Rounded to 0.1 and kept within 0.1 ... 255, the raw reflectivity's range: tools that take intensity as 8 bits
+      // read it as before, and it has a few thousand values at most.
+      const double v = std::nearbyint(raw * std::exp(-corr) * 10.0) / 10.0;
+      intensity[i] = static_cast<float>(std::min(std::max(v, 0.1), 255.0));
     }
     return with;
   }
